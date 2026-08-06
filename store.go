@@ -13,6 +13,8 @@
 //   - All operations are thread-safe via RWMutex
 //   - Reads can proceed concurrently
 //   - Writes are serialized
+//   - Compaction rewrites the log without holding the lock, so reads and writes
+//     keep running for all but a short reconciliation at the end
 //   - Open acquires an exclusive process lock for the database path
 //
 // Durability:
@@ -686,7 +688,41 @@ func copyLogFile(src, dst string) error {
 	return syncParentDirectory(dst)
 }
 
-// Compact removes deleted entries and rewrites the log
+// compactionYield is a test-only seam, nil in production. It is called at the
+// start of the lock-free rewrite — the exact point where the previous
+// implementation held the exclusive lock — so a test can assert that a reader
+// still makes progress there rather than inferring it from timing.
+var compactionYield func()
+
+// Compact removes deleted entries and rewrites the log.
+//
+// THE REWRITE ITSELF RUNS WITHOUT THE STORE LOCK, AND THAT IS THE WHOLE POINT
+// OF THE THREE PHASES BELOW.
+//
+// This used to hold s.mu — the exclusive lock — for the entire rewrite: read
+// every live record off disk, append every one to a new log, sync it, then swap
+// the files. On a large store that is minutes of held write lock, and because
+// it is the write lock, every Get, Exists, Keys and ForEach waits behind it.
+// Measured in a decypharr deployment: a repair sweep spiked the dead ratio, the
+// automatic compaction ticker fired, and the HTTP API served nothing for about
+// two minutes. Background housekeeping must never be able to stall reads.
+//
+//	phase 1  brief RLock  — snapshot the index
+//	phase 2  NO LOCK      — read every snapshotted record, write the new log
+//	phase 3  brief Lock   — copy whatever changed during phase 2, then swap
+//
+// Phase 3 is bounded by the writes that landed DURING the compaction rather
+// than by the size of the store, which is what turns an O(store) stall into an
+// O(delta) one. The crash-safety sequence — sync, close, temp/ready/backup
+// renames, reopen — is unchanged and still runs under the phase 3 lock; it is
+// renames and one small sync, not proportional to the data.
+//
+// Phase 2 is safe outside the lock because THE LOG IS APPEND-ONLY: bytes at an
+// already-written offset never change, so a snapshot of (key -> record offset,
+// size) stays readable no matter what concurrent writers append after it. It
+// reads through readRecordAndExtensionsFromFile rather than the memory map,
+// because the map is the one part of the log that a concurrent append can pull
+// out from under a reader; see that function for why.
 func (s *Store) Compact() error {
 	if s.closed.Load() {
 		return ErrStoreClosed
@@ -700,11 +736,24 @@ func (s *Store) Compact() error {
 	}
 	defer s.compacting.Store(false)
 
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	// ── phase 1: snapshot the index under a brief read lock ──────────────────
+	// index.Put replaces the *indexEntry for a key, it never mutates one in
+	// place, so these pointers keep describing the record as it was here.
+	s.mu.RLock()
+	oldLog := s.log
+	oldPath := oldLog.path
+	oldVersion := oldLog.version
+	keys := s.index.KeysSortedByOffset()
+	snapshot := make(map[string]*indexEntry, len(keys))
+	for _, key := range keys {
+		if entry := s.index.Get(key); entry != nil {
+			snapshot[key] = entry
+		}
+	}
+	s.mu.RUnlock()
 
-	// Create new log file
-	oldPath := s.log.path
+	// Create new log file. Only compaction touches these paths, and the CAS
+	// above makes compaction single-flight, so preparing them needs no lock.
 	newLogPath := oldPath + compactionTempSuffix
 	readyPath := oldPath + compactionReadySuffix
 	backupPath := oldPath + compactionBackupSuffix
@@ -725,37 +774,38 @@ func (s *Store) Compact() error {
 	if err != nil {
 		return fmt.Errorf("failed to create compaction log: %w", err)
 	}
+	// abort discards a half-built replacement. It is only used before the
+	// rename sequence starts: once the old log is being replaced, the recovery
+	// each step needs is specific and is spelled out inline below.
+	abort := func(err error) error {
+		_ = newLog.Close()
+		_ = os.Remove(newLogPath)
+		return err
+	}
 
-	// Write all live entries to new log
 	newIndex := newIndex(s.options.IndexedFields)
-	keys := s.index.KeysSortedByOffset()
 
-	for _, key := range keys {
-		entry := s.index.Get(key)
-		if entry == nil {
-			continue
-		}
-
+	// copyRecord copies one live record from the old log into the new one. It
+	// is used by both the lock-free bulk pass and the locked catch-up pass, so
+	// it must stay safe with no lock held.
+	copyRecord := func(key string, entry *indexEntry) error {
 		// Read value from old log. An extension entry this build does not know
 		// travels with the value: dropping it would lose data that a build which
 		// does know the tag still needs.
 		var value, extensions []byte
-		if s.log.version >= 4 {
-			value, extensions, err = s.log.ReadRecordAndExtensionsAt(entry.RecordOffset, entry.StoredSize)
+		var err error
+		if oldVersion >= 4 {
+			value, extensions, err = oldLog.readRecordAndExtensionsFromFile(entry.RecordOffset, entry.StoredSize)
 		} else {
-			value, err = s.log.ReadAt(entry.Offset, entry.Size)
+			value, err = oldLog.ReadAt(entry.Offset, entry.Size)
 		}
 		if err != nil {
-			_ = newLog.Close()
-			_ = os.Remove(newLogPath)
 			return fmt.Errorf("failed to read during compaction: %w", err)
 		}
 
 		// Write to new log
 		offset, size, recordOffset, storedSize, err := newLog.Append(key, value, false, entry.Attributes, extensions)
 		if err != nil {
-			_ = newLog.Close()
-			_ = os.Remove(newLogPath)
 			return fmt.Errorf("failed to write during compaction: %w", err)
 		}
 
@@ -767,6 +817,85 @@ func (s *Store) Compact() error {
 			StoredSize:   storedSize,
 			Attributes:   entry.Attributes,
 		})
+		return nil
+	}
+
+	// ── phase 2: write all live entries to the new log, holding NOTHING ──────
+	if compactionYield != nil {
+		compactionYield()
+	}
+	for _, key := range keys {
+		entry := snapshot[key]
+		if entry == nil {
+			continue
+		}
+		if err := copyRecord(key, entry); err != nil {
+			return abort(err)
+		}
+	}
+
+	// Flush the bulk of the new log before taking the exclusive lock, so the
+	// sync that must happen under it only has the catch-up delta left to write.
+	if err := newLog.Sync(); err != nil {
+		return abort(fmt.Errorf("failed to sync compaction log: %w", err))
+	}
+
+	// ── phase 3: reconcile and swap, under the exclusive lock ────────────────
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	// A Close that ran during phase 2 has already closed the log this rewrite
+	// was built from. Throw the replacement away rather than install it over a
+	// store nobody owns any more.
+	if s.closed.Load() {
+		return abort(ErrStoreClosed)
+	}
+
+	// Reconcile the new index against the live one. Every mutation during phase
+	// 2 lands in exactly one of these two passes:
+	//
+	//   - a Put of a new key has no snapshot entry, and a Put over a snapshot
+	//     key appended a record at a different offset, because the log is
+	//     append-only and an offset is never reused. Both are copied here, and
+	//     for an overwrite newIndex.Put replaces the entry phase 2 wrote, so the
+	//     stale copy is simply dead space in the new log — never a duplicate.
+	//   - a Delete removed the key from the live index, so the pass below drops
+	//     the copy phase 2 made of it. Dropping it from the index is not enough:
+	//     the record is already in the new log, and recover() rebuilds the index
+	//     from the log, so without a tombstone behind it the key would come back
+	//     from the dead on the next Open. A Delete followed by a Put is caught by
+	//     the first pass instead, and stays live.
+	//
+	// The cost is bounded by the writes that happened during phase 2 plus one
+	// map lookup per key, not by the size of the store.
+	var catchUpErr error
+	s.index.ForEachEntry(func(key string, entry *indexEntry) bool {
+		if entry == nil {
+			return true
+		}
+		if prev, ok := snapshot[key]; ok && prev.RecordOffset == entry.RecordOffset && prev.StoredSize == entry.StoredSize {
+			return true // unchanged since the snapshot; phase 2 already copied it
+		}
+		if err := copyRecord(key, entry); err != nil {
+			catchUpErr = err
+			return false
+		}
+		return true
+	})
+	if catchUpErr != nil {
+		return abort(catchUpErr)
+	}
+	for key := range snapshot {
+		if s.index.Get(key) != nil {
+			continue
+		}
+		// The tombstone has to follow the copy phase 2 made, which it does:
+		// nothing appends for this key after here, and the last record for a key
+		// is the one recovery believes.
+		if _, _, _, _, err := newLog.Append(key, nil, true, nil, nil); err != nil {
+			return abort(fmt.Errorf("failed to write tombstone during compaction: %w", err))
+		}
+		newIndex.Delete(key)
 	}
 
 	// Sync new log
@@ -790,7 +919,9 @@ func (s *Store) Compact() error {
 
 	// Replace through a recoverable three-file transaction. Open() knows how
 	// to finish either side of this sequence after a process crash.
-	oldLog := s.log
+	//
+	// s.log is still the oldLog captured in phase 1: the CAS above makes
+	// compaction single-flight, and nothing else ever replaces the log.
 	if err := oldLog.Close(); err != nil {
 		reopened, reopenErr := openAppendLogFile(oldPath)
 		if reopenErr == nil {

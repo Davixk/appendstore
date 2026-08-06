@@ -155,6 +155,20 @@ func (idx *index) ForEach(fn func(key string, entry *indexEntry) error) error {
 	return nil
 }
 
+// ForEachEntry visits every live entry in place. Unlike ForEach it copies
+// nothing, so the callback must treat the entry and its attributes as
+// read-only and must not add or remove keys while iterating. Compaction's
+// catch-up pass uses it because it runs under the exclusive store lock, where
+// cloning the whole index would put the O(store) work back inside the section
+// the three-phase design exists to keep short.
+func (idx *index) ForEachEntry(fn func(key string, entry *indexEntry) bool) {
+	for key, entry := range idx.entries {
+		if !fn(key, entry) {
+			return
+		}
+	}
+}
+
 func (idx *index) KeysBy(field, value string) []string {
 	values := idx.byAttribute[field]
 	if values == nil {

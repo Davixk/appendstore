@@ -697,13 +697,34 @@ func (l *appendLog) ReadRecordAndExtensionsAt(recordOffset, storedSize int64) ([
 	if err := checkStoredSize(storedSize); err != nil {
 		return nil, nil, err
 	}
-	record, ok := l.mappedRecord(recordOffset, storedSize)
-	if !ok {
-		record = make([]byte, storedSize)
-		if _, err := l.file.ReadAt(record, recordOffset); err != nil {
-			return nil, nil, err
-		}
+	if record, ok := l.mappedRecord(recordOffset, storedSize); ok {
+		return splitRecordAndExtensions(record)
 	}
+	return l.readRecordAndExtensionsFromFile(recordOffset, storedSize)
+}
+
+// readRecordAndExtensionsFromFile is ReadRecordAndExtensionsAt with the memory
+// map deliberately bypassed, and it is the only read a caller may issue without
+// holding the store lock.
+//
+// The map is synchronized by the store lock alone (see the mapped field): an
+// Append that grows past the mapping calls remap, which unmaps the region while
+// a lock-free reader would still be walking it — a data race on l.mapped and,
+// on the bytes themselves, a segfault. A positioned file read shares no state
+// with a concurrent append: os.File.ReadAt is a pread that moves no cursor, and
+// the log is append-only, so bytes at an already-written offset never change.
+func (l *appendLog) readRecordAndExtensionsFromFile(recordOffset, storedSize int64) ([]byte, []byte, error) {
+	if err := checkStoredSize(storedSize); err != nil {
+		return nil, nil, err
+	}
+	record := make([]byte, storedSize)
+	if _, err := l.file.ReadAt(record, recordOffset); err != nil {
+		return nil, nil, err
+	}
+	return splitRecordAndExtensions(record)
+}
+
+func splitRecordAndExtensions(record []byte) ([]byte, []byte, error) {
 	bounds, err := validateStoredRecord(record)
 	if err != nil {
 		return nil, nil, err
