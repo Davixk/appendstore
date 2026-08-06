@@ -1,6 +1,9 @@
 package appendstore
 
-import "sort"
+import (
+	"sort"
+	"sync"
+)
 
 // Metadata is the application-defined metadata associated with a value.
 // Its Attributes map is always a defensive copy owned by the caller.
@@ -28,6 +31,14 @@ type index struct {
 	indexedFields map[string]struct{}
 	byAttribute   map[string]map[string]map[string]struct{} // field -> value -> keys
 
+	// sortedMu guards the sorted-key cache, which is the one piece of index
+	// state a caller mutates while holding only the store READ lock:
+	// KeysSortedByOffset populates it, and Store.ForEach reaches it under
+	// RLock, so two concurrent scans write these fields at the same time. The
+	// store lock cannot order that — it is not excluding them from each other —
+	// so the cache carries its own. It is always the innermost lock and is
+	// never held across another acquisition.
+	sortedMu    sync.Mutex
 	sortedKeys  []string
 	sortedDirty bool
 }
@@ -56,7 +67,18 @@ func (idx *index) Put(key string, entry *indexEntry) {
 	entry.Attributes = cloneAttributes(entry.Attributes)
 	idx.entries[key] = entry
 	idx.addToSecondary(key, entry)
+	idx.markSortedDirty()
+}
+
+// markSortedDirty invalidates the sorted-key cache. Callers hold the store
+// write lock, so no reader can be in KeysSortedByOffset, but taking sortedMu
+// anyway keeps the rule for these two fields local and checkable: every access
+// holds sortedMu. The lock is uncontended here and costs nothing next to the
+// log write the caller is already doing.
+func (idx *index) markSortedDirty() {
+	idx.sortedMu.Lock()
 	idx.sortedDirty = true
+	idx.sortedMu.Unlock()
 }
 
 // Get returns the stored entry itself, not a copy. Callers must treat the
@@ -69,7 +91,7 @@ func (idx *index) Get(key string) *indexEntry {
 func (idx *index) Delete(key string) {
 	if entry, ok := idx.entries[key]; ok {
 		idx.removeFromSecondary(key, entry)
-		idx.sortedDirty = true
+		idx.markSortedDirty()
 		delete(idx.entries, key)
 	}
 }
@@ -86,7 +108,12 @@ func (idx *index) Keys() []string {
 	return keys
 }
 
+// KeysSortedByOffset returns every live key in disk order. It is a read as far
+// as the store is concerned — callers reach it under the store READ lock — but
+// it writes the cache it serves from, so it takes sortedMu for the whole call.
 func (idx *index) KeysSortedByOffset() []string {
+	idx.sortedMu.Lock()
+	defer idx.sortedMu.Unlock()
 	if !idx.sortedDirty && len(idx.sortedKeys) == len(idx.entries) {
 		return append([]string(nil), idx.sortedKeys...)
 	}

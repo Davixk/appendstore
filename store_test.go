@@ -991,6 +991,44 @@ func TestStoreConcurrentAccess(t *testing.T) {
 	wg.Wait()
 }
 
+// ForEach takes the store READ lock and then populates the index's sorted-key
+// cache, so two scans running at once write the same fields with nothing
+// ordering them. Reads are meant to be the concurrent case; this is a plain
+// pair of listings, no writer involved. It is a -race test: without the
+// detector the torn cache is invisible until a scan returns a stale key set.
+func TestConcurrentScansDoNotRaceOnTheSortedKeyCache(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "store.db")
+	store := openTestStore(t, path)
+	for i := 0; i < 200; i++ {
+		if err := store.Put(fmt.Sprintf("key-%04d", i), []byte("value"), nil); err != nil {
+			t.Fatalf("put: %v", err)
+		}
+	}
+
+	var wg sync.WaitGroup
+	for scanner := 0; scanner < 4; scanner++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := 0; i < 50; i++ {
+				seen := 0
+				if err := store.ForEach(func(string, []byte) error {
+					seen++
+					return nil
+				}); err != nil {
+					t.Errorf("foreach: %v", err)
+					return
+				}
+				if seen != 200 {
+					t.Errorf("foreach visited %d entries, want 200", seen)
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
+}
+
 func TestForEachMetadataCallbackCanMutateStore(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "store.db")
 	store := openTestStore(t, path)
